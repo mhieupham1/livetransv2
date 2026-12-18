@@ -1,6 +1,6 @@
 # Phiên Dịch realtime
 
-Ứng dụng web phiên dịch hội thoại trực tiếp giữa tiếng Việt, tiếng Anh và tiếng Nhật.
+Ứng dụng web phiên dịch hội thoại trực tiếp giữa tiếng Việt, tiếng Anh, tiếng Nhật, tiếng Trung (giản thể) và tiếng Indonesia.
 
 ## Tính năng
 
@@ -8,7 +8,7 @@
 - Tự chia lượt nói theo khoảng lặng, nhận diện ngôn ngữ và chuyển câu vào đúng khung Việt, Anh hoặc Nhật.
 - Tự động dùng lại endpoint HTTP transcription nếu kết nối realtime bị lỗi hoặc timeout.
 - Dịch streaming qua API tương thích OpenAI.
-- Phiên dịch một chiều hoặc hai chiều giữa Việt, Anh và Nhật.
+- Phiên dịch một chiều hoặc hai chiều giữa Việt, Anh, Nhật, Trung và Indonesia.
 - Điều khiển session với thời lượng, tạm dừng và kết thúc.
 - Đọc bản dịch bằng giọng nói của trình duyệt.
 - Từ khóa/ngữ cảnh để dịch chính xác thuật ngữ và tên riêng.

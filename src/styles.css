@@ -571,3 +571,7 @@ button {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
+
+.ui-language-select { display: block; width: calc(100% - 42px); margin: 0 21px; padding: 10px 12px; color: #3b3f45; background: #fafafa; border: 1px solid #e0e3e6; border-radius: 8px; font-size: 12px; }
+.ui-language-select:focus-visible { outline: 2px solid #ffac91; outline-offset: 2px; }
+.settings-modal { max-height: calc(100dvh - 40px); overflow-y: auto; }

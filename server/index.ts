@@ -13,6 +13,8 @@ const languages = {
   vi: "Vietnamese",
   en: "English",
   ja: "Japanese",
+  zh: "Simplified Chinese (Mandarin)",
+  id: "Indonesian",
 } as const;
 
 type LanguageCode = keyof typeof languages;
@@ -160,7 +162,7 @@ app.post(
       return;
     }
 
-    const apiKey = process.env.LLM_API_KEY;
+    const apiKey = process.env.STT_API_KEY || process.env.LLM_API_KEY;
     if (!apiKey) {
       response.status(503).json({
         error: "Backend chưa được cấu hình LLM_API_KEY. Hãy tạo file .env từ .env.example.",
@@ -179,7 +181,7 @@ app.post(
       ? request.body.language.trim().toLowerCase().split(/[-_]/, 1)[0]
       : "";
     const language = requestedLanguage in languages ? requestedLanguage as LanguageCode : "";
-    const baseUrl = (process.env.LLM_BASE_URL || "http://localhost:8001").replace(/\/$/, "");
+    const baseUrl = (process.env.STT_BASE_URL || process.env.LLM_BASE_URL || "http://localhost:8001").replace(/\/$/, "");
     const model = process.env.TRANSCRIPTION_MODEL || "whisper-1";
     const controller = new AbortController();
 
@@ -293,6 +295,7 @@ app.post("/api/translate", async (request, response) => {
           },
           { role: "user", content: text },
         ],
+        ...(process.env.LLM_REASONING_EFFORT ? { reasoning_effort: process.env.LLM_REASONING_EFFORT } : {}),
         temperature: 0.1,
         stream: false,
       }),
@@ -416,6 +419,7 @@ app.post("/api/summarize", async (request, response) => {
           },
           { role: "user", content: transcript },
         ],
+        ...(process.env.LLM_REASONING_EFFORT ? { reasoning_effort: process.env.LLM_REASONING_EFFORT } : {}),
         temperature: 0.2,
         stream: false,
       }),
@@ -468,7 +472,7 @@ server.on("upgrade", (request, socket, head) => {
 });
 
 realtimeServer.on("connection", (client) => {
-  const apiKey = process.env.LLM_API_KEY;
+  const apiKey = process.env.STT_API_KEY || process.env.LLM_API_KEY;
   const model = process.env.TRANSCRIPTION_MODEL || "whisper-1";
   if (!apiKey || model !== "soniox-stt") {
     client.send(realtimeError(!apiKey
@@ -478,7 +482,7 @@ realtimeServer.on("connection", (client) => {
     return;
   }
 
-  const baseUrl = new URL((process.env.LLM_BASE_URL || "http://localhost:8001").replace(/\/$/, ""));
+  const baseUrl = new URL((process.env.STT_BASE_URL || process.env.LLM_BASE_URL || "http://localhost:8001").replace(/\/$/, ""));
   baseUrl.protocol = baseUrl.protocol === "https:" ? "wss:" : "ws:";
   baseUrl.pathname = `${baseUrl.pathname.replace(/\/$/, "")}/v1/audio/transcriptions/realtime`;
   const upstream = new WebSocket(baseUrl, {

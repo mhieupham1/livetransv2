@@ -1,3 +1,5 @@
+import type { MicVAD } from "@ricky0123/vad-web";
+import { loadUiLanguage, translateUi, UI_LANGUAGES, type UiLanguage } from "./i18n";
 import {
   FormEvent,
   ReactNode,
@@ -9,7 +11,7 @@ import {
   useState,
 } from "react";
 
-type LanguageCode = "vi" | "en" | "ja";
+type LanguageCode = "vi" | "en" | "ja" | "zh" | "id";
 type SessionMode = "one-way" | "two-way";
 type SessionStatus = "idle" | "running" | "paused";
 type EntryStatus = "translating" | "done" | "error";
@@ -28,19 +30,24 @@ type ConversationEntry = {
   sessionSecond: number;
 };
 
+type PlaybackOverlap = { entry: ConversationEntry; duringPlayback: boolean };
+
 const LANGUAGES: Record<LanguageCode, { name: string; short: string; speechCode: string }> = {
-  vi: { name: "Tiếng Việt", short: "VI", speechCode: "vi-VN" },
+  vi: { name: "Vietnamese", short: "VI", speechCode: "vi-VN" },
   en: { name: "English", short: "EN", speechCode: "en-US" },
-  ja: { name: "日本語", short: "JA", speechCode: "ja-JP" },
+  ja: { name: "Japanese", short: "JA", speechCode: "ja-JP" },
+  zh: { name: "Chinese (Simplified)", short: "ZH", speechCode: "zh-CN" },
+  id: { name: "Indonesian", short: "ID", speechCode: "id-ID" },
 };
 
 const STORAGE_KEY = "relay-translation-session-v2";
 const TEXT_SIZE_STORAGE_KEY = "relay-transcript-text-size-v1";
 const MOBILE_MERGED_VIEW_STORAGE_KEY = "relay-mobile-merged-view-v1";
+const PLAYBACK_ECHO_TAIL_MS = 900;
 const SILENCE_COMMIT_MS = 1_200;
 const MIN_TRANSLATION_INTERVAL_MS = 700;
 const PCM_SAMPLE_RATE = 24_000;
-const PCM_PRE_ROLL_CHUNKS = 6;
+const PCM_PRE_ROLL_CHUNKS = 16; // About half a second of 32 ms audio frames.
 const WEBM_MIME_TYPES = [
   "audio/webm;codecs=opus",
   "audio/webm",
@@ -119,6 +126,8 @@ function normalizeDetectedLanguage(value: string): LanguageCode | null {
   if (["vi", "vie", "vietnamese"].includes(base)) return "vi";
   if (["en", "eng", "english"].includes(base)) return "en";
   if (["ja", "jp", "jpn", "japanese"].includes(base)) return "ja";
+  if (["zh", "zho", "chi", "chinese", "cmn", "mandarin"].includes(base)) return "zh";
+  if (["id", "ind", "indonesian"].includes(base)) return "id";
   return null;
 }
 
@@ -129,6 +138,42 @@ function realtimeWebSocketUrl() {
 
 function cleanRealtimeTranscript(value: string) {
   return value.replace(/<end>/gi, "").trim();
+}
+
+// Compare spoken text independently of punctuation, spacing and Japanese kana width/script.
+function speechCharacters(text: string) {
+  return text.normalize("NFKC").toLowerCase().replace(/[ァ-ヶ]/g, (kana) =>
+    String.fromCharCode(kana.charCodeAt(0) - 0x60)).replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function removePlaybackEcho(text: string, overlap?: PlaybackOverlap) {
+  const clean = cleanRealtimeTranscript(text);
+  if (!overlap || !clean) return clean;
+  const spoken = speechCharacters(overlap.entry.translation);
+  const heard = speechCharacters(clean);
+  if (!heard || spoken.includes(heard)) return "";
+
+  // The same recording can contain the tail of the speaker output followed by a real reply.
+  let prefix = "";
+  let end = 0;
+  for (const character of clean) {
+    const next = prefix + speechCharacters(character);
+    if (!spoken.includes(next)) break;
+    prefix = next;
+    end += character.length;
+  }
+  if (prefix.length >= 3 && (prefix === spoken || spoken.endsWith(prefix))) {
+    return clean.slice(end).trim();
+  }
+  // STT can spell a word differently. Check how much of the heard phrase occurs in the playback.
+  if (heard.length >= 5) {
+    let matches = 0;
+    for (let i = 1; i < heard.length; i++) {
+      if (spoken.includes(heard.slice(i - 1, i + 1))) matches++;
+    }
+    if (matches / (heard.length - 1) >= 0.85) return "";
+  }
+  return clean;
 }
 
 function supportedWebmMimeType() {
@@ -175,6 +220,12 @@ function loadMobileMergedView() {
 }
 
 export default function App() {
+  const [uiLanguage, setUiLanguage] = useState<UiLanguage>(loadUiLanguage);
+  const t = (text: string) => translateUi(uiLanguage, text);
+  useEffect(() => {
+    document.documentElement.lang = uiLanguage;
+    try { localStorage.setItem("relay-ui-language", uiLanguage); } catch { /* Storage may be unavailable. */ }
+  }, [uiLanguage]);
   const [source, setSource] = useState<LanguageCode>("vi");
   const [target, setTarget] = useState<LanguageCode>("en");
   const [activeLanguage, setActiveLanguage] = useState<LanguageCode>("vi");
@@ -182,7 +233,7 @@ export default function App() {
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [entries, setEntries] = useState<ConversationEntry[]>(loadHistory);
-  const [manualText, setManualText] = useState<Record<LanguageCode, string>>({ vi: "", en: "", ja: "" });
+  const [manualText, setManualText] = useState<Record<LanguageCode, string>>({ vi: "", en: "", ja: "", zh: "", id: "" });
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [transcriptionCount, setTranscriptionCount] = useState(0);
@@ -201,15 +252,17 @@ export default function App() {
   const [transcriptionModel, setTranscriptionModel] = useState("whisper-1");
   const [realtimePartial, setRealtimePartial] = useState<RealtimePartial | null>(null);
 
+  const voiceEnabledRef = useRef(voiceEnabled);
+  const playbackQueueRef = useRef<ConversationEntry[]>([]);
+  const playingRef = useRef<ConversationEntry | null>(null);
+  const recentPlaybackRef = useRef<{ entry: ConversationEntry; until: number } | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
-  const pcmSinkRef = useRef<GainNode | null>(null);
   const pcmPreRollRef = useRef<string[]>([]);
   const pcmSegmentSenderRef = useRef<((audio: string) => void) | null>(null);
   const finishPcmSegmentRef = useRef<(transcribe: boolean) => void>(() => undefined);
-  const vadFrameRef = useRef<number | null>(null);
+  const vadRef = useRef<MicVAD | null>(null);
   const captureActiveRef = useRef(false);
   const chunksRef = useRef<Blob[]>([]);
   const segmentStartedAtRef = useRef(0);
@@ -229,8 +282,8 @@ export default function App() {
   const lastTranslationStartedAtRef = useRef(0);
   const realtimeSocketsRef = useRef(new Set<WebSocket>());
   const activeRealtimeSegmentRef = useRef("");
-  const beginRealtimeRef = useRef<() => void>(() => undefined);
-  const transcribeAudioRef = useRef<(audio: Blob, durationMs: number, language: LanguageCode, sessionSecond: number) => void>(() => undefined);
+  const beginRealtimeRef = useRef<(overlap?: PlaybackOverlap) => void>(() => undefined);
+  const transcribeAudioRef = useRef<(audio: Blob, durationMs: number, language: LanguageCode, sessionSecond: number, overlap?: PlaybackOverlap) => void>(() => undefined);
   const startSegmentRef = useRef<() => void>(() => undefined);
   const panelScrollsRef = useRef<Record<string, HTMLDivElement | null>>({});
   const mergedInputRef = useRef<HTMLInputElement | null>(null);
@@ -333,15 +386,37 @@ export default function App() {
     setEntries((current) => current.map((entry) => (entry.id === id ? { ...entry, ...update } : entry)));
   }, []);
 
-  const speakTranslation = useCallback((text: string, language: LanguageCode) => {
-    if (!voiceEnabled || !("speechSynthesis" in window)) return;
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = LANGUAGES[language].speechCode;
-    utterance.rate = language === "ja" ? 0.95 : 1;
-    const voice = window.speechSynthesis.getVoices().find((item) => item.lang.startsWith(language));
+  const playNext = useCallback(function playNext() {
+    if (!voiceEnabledRef.current || playingRef.current || speechDetectedRef.current || !window.speechSynthesis) return;
+    const entry = playbackQueueRef.current.shift();
+    if (!entry) return;
+    playingRef.current = entry;
+    const utterance = new SpeechSynthesisUtterance(entry.translation);
+    utterance.lang = LANGUAGES[entry.target].speechCode;
+    utterance.rate = entry.target === "ja" ? 0.95 : 1;
+    const voice = window.speechSynthesis.getVoices().find((item) => item.lang.startsWith(entry.target));
     if (voice) utterance.voice = voice;
+    utterance.onend = utterance.onerror = () => {
+      if (playingRef.current !== entry) return;
+      recentPlaybackRef.current = { entry, until: performance.now() + PLAYBACK_ECHO_TAIL_MS };
+      playingRef.current = null;
+      playNext();
+    };
     window.speechSynthesis.speak(utterance);
-  }, [voiceEnabled]);
+  }, []);
+
+  const clearPlayback = useCallback(() => {
+    playbackQueueRef.current = [];
+    if (playingRef.current) recentPlaybackRef.current = { entry: playingRef.current, until: performance.now() + PLAYBACK_ECHO_TAIL_MS };
+    playingRef.current = null;
+    window.speechSynthesis?.cancel();
+  }, []);
+
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+    if (!voiceEnabled) clearPlayback();
+    else if (!isSpeaking) playNext();
+  }, [voiceEnabled, isSpeaking, clearPlayback, playNext]);
 
   const translateEntry = useCallback(async (entry: ConversationEntry) => {
     const controller = new AbortController();
@@ -368,7 +443,10 @@ export default function App() {
       const finalText = body?.translation?.trim() || "";
       if (!finalText) throw new Error("Mô hình không trả về bản dịch.");
       updateEntry(entry.id, { translation: finalText, status: "done" });
-      speakTranslation(finalText, entry.target);
+      if (voiceEnabledRef.current && !controller.signal.aborted && window.speechSynthesis) {
+        playbackQueueRef.current.push({ ...entry, translation: finalText });
+        playNext();
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       const message = error instanceof Error ? error.message : "Đã xảy ra lỗi khi dịch.";
@@ -377,7 +455,7 @@ export default function App() {
     } finally {
       controllersRef.current.delete(entry.id);
     }
-  }, [context, speakTranslation, updateEntry]);
+  }, [context, playNext, updateEntry]);
 
   const enqueueTranslation = useCallback((entry: ConversationEntry) => {
     const conversationEpoch = conversationEpochRef.current;
@@ -396,21 +474,22 @@ export default function App() {
       });
   }, [translateEntry]);
 
-  const submitText = useCallback((rawText: string, fromLanguage = activeLanguage, atSecond = elapsedRef.current) => {
+  const submitText = useCallback((rawText: string, fromLanguage = activeLanguage, atSecond = elapsedRef.current, interrupted?: ConversationEntry) => {
     const text = cleanRealtimeTranscript(rawText);
     if (!text) return;
     const toLanguage = fromLanguage === source ? target : source;
+    const previous = interrupted?.source === fromLanguage && interrupted.target === toLanguage ? interrupted : undefined;
     const entry: ConversationEntry = {
-      id: makeId(),
+      id: previous?.id ?? makeId(),
       source: fromLanguage,
       target: toLanguage,
-      sourceText: text,
+      sourceText: previous ? `${previous.sourceText} ${text}` : text,
       translation: "",
       status: "translating",
-      createdAt: Date.now(),
-      sessionSecond: atSecond,
+      createdAt: previous?.createdAt ?? Date.now(),
+      sessionSecond: previous?.sessionSecond ?? atSecond,
     };
-    setEntries((current) => [...current, entry]);
+    setEntries((current) => previous ? current.map((item) => item.id === previous.id ? entry : item) : [...current, entry]);
     setManualText((current) => ({ ...current, [fromLanguage]: "" }));
     setNotice(null);
     enqueueTranslation(entry);
@@ -420,13 +499,21 @@ export default function App() {
     activeLanguageRef.current = activeLanguage;
   }, [activeLanguage]);
 
+  const confirmSpeaker = useCallback((overlap?: PlaybackOverlap) => {
+    if (!overlap?.duringPlayback || playingRef.current !== overlap.entry) return;
+    recentPlaybackRef.current = { entry: overlap.entry, until: performance.now() + PLAYBACK_ECHO_TAIL_MS };
+    playingRef.current = null;
+    window.speechSynthesis.cancel();
+  }, []);
+
   const routeTranscription = useCallback((
     rawText: string,
     detectedLanguages: string[],
     fallbackLanguage: LanguageCode,
     sessionSecond: number,
+    overlap?: PlaybackOverlap,
   ) => {
-    const text = rawText.trim();
+    const text = removePlaybackEcho(rawText, overlap);
     if (!text) return;
     const rawLanguageCode = detectedLanguages.find((value) => value.trim())?.trim() || "";
     const detectedLanguage = normalizeDetectedLanguage(rawLanguageCode);
@@ -451,14 +538,16 @@ export default function App() {
       activeLanguageRef.current = detectedLanguage;
       setActiveLanguage(detectedLanguage);
     }
-    submitText(text, routedLanguage, sessionSecond);
-  }, [mode, source, submitText, target, transcriptionProvider]);
+    confirmSpeaker(overlap);
+    submitText(text, routedLanguage, sessionSecond, overlap?.duringPlayback ? overlap.entry : undefined);
+  }, [confirmSpeaker, mode, source, submitText, target, transcriptionProvider]);
 
   const transcribeAudio = useCallback(async (
     audio: Blob,
     durationMs: number,
     language: LanguageCode,
     sessionSecond: number,
+    overlap?: PlaybackOverlap,
   ) => {
     if (audio.size < 500) return;
     const conversationEpoch = conversationEpochRef.current;
@@ -480,7 +569,7 @@ export default function App() {
       if (conversationEpoch !== conversationEpochRef.current) return;
       const text = body?.text?.trim();
       if (!text) return;
-      routeTranscription(text, [body?.languageCode || ""], language, sessionSecond);
+      routeTranscription(text, [body?.languageCode || ""], language, sessionSecond, overlap);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Không thể nhận dạng đoạn ghi âm.");
     } finally {
@@ -489,12 +578,12 @@ export default function App() {
   }, [context, routeTranscription]);
 
   useEffect(() => {
-    transcribeAudioRef.current = (audio, durationMs, language, sessionSecond) => {
-      void transcribeAudio(audio, durationMs, language, sessionSecond);
+    transcribeAudioRef.current = (audio, durationMs, language, sessionSecond, overlap) => {
+      void transcribeAudio(audio, durationMs, language, sessionSecond, overlap);
     };
   }, [transcribeAudio]);
 
-  const beginPcmSegment = useCallback(() => {
+  const beginPcmSegment = useCallback((overlap?: PlaybackOverlap) => {
     if (!captureActiveRef.current || pcmSegmentSenderRef.current) return;
     if (transcriptionModel !== "soniox-stt") {
       setNotice("Chế độ ghi âm PCM cần dịch vụ STT realtime.");
@@ -606,13 +695,19 @@ export default function App() {
         };
         if (event.type === "transcription.partial") {
           if (activeRealtimeSegmentRef.current !== segmentId) return;
+          const text = removePlaybackEcho(event.transcript || "", overlap);
+          if (!text) {
+            setRealtimePartial(null);
+            return;
+          }
+          if (speechCharacters(text).length >= 3) confirmSpeaker(overlap);
           const tokenLanguage = event.tokens
             ?.map((token) => normalizeDetectedLanguage(token.language || ""))
             .reverse()
             .find((language): language is LanguageCode => Boolean(language));
           setRealtimePartial({
             segmentId,
-            text: cleanRealtimeTranscript(event.transcript || ""),
+            text,
             language: tokenLanguage && (tokenLanguage === source || tokenLanguage === target)
               ? tokenLanguage
               : segmentLanguage,
@@ -623,7 +718,7 @@ export default function App() {
             typeof language === "string" ? language : language.code || ""
           ));
           if (transcript && conversationEpoch === conversationEpochRef.current) {
-            routeTranscription(transcript, detectedLanguages, segmentLanguage, sessionSecond);
+            routeTranscription(transcript, detectedLanguages, segmentLanguage, sessionSecond, overlap);
           }
           cleanup();
         } else if (event.type === "error") {
@@ -638,7 +733,7 @@ export default function App() {
       realtimeSocketsRef.current.delete(socket);
       if (!finished) cleanup(socketOpened && committed ? "Kết nối STT realtime đã đóng trước khi có kết quả." : undefined);
     };
-  }, [context, routeTranscription, source, target, transcriptionModel]);
+  }, [confirmSpeaker, context, routeTranscription, source, target, transcriptionModel]);
 
   const startSegment = useCallback(() => {
     const stream = mediaStreamRef.current;
@@ -726,6 +821,12 @@ export default function App() {
           };
           if (event.type === "transcription.partial") {
             if (activeRealtimeSegmentRef.current !== segmentId) return;
+            const text = removePlaybackEcho(event.transcript || "", overlap);
+            if (!text) {
+              setRealtimePartial(null);
+              return;
+            }
+            if (speechCharacters(text).length >= 3) confirmSpeaker(overlap);
             const tokenLanguage = event.tokens
               ?.map((token) => normalizeDetectedLanguage(token.language || ""))
               .reverse()
@@ -735,7 +836,7 @@ export default function App() {
               : segmentLanguage;
             setRealtimePartial({
               segmentId,
-              text: cleanRealtimeTranscript(event.transcript || ""),
+              text,
               language: partialLanguage,
             });
           } else if (event.type === "conversation.item.input_audio_transcription.completed") {
@@ -775,8 +876,11 @@ export default function App() {
         });
       }
     };
-    beginRealtimeRef.current = beginRealtime;
-    beginRealtime();
+    let overlap: PlaybackOverlap | undefined;
+    beginRealtimeRef.current = (previous) => {
+      overlap = previous;
+      beginRealtime();
+    };
 
     recorder.ondataavailable = (event) => {
       if (!event.data.size) return;
@@ -794,6 +898,8 @@ export default function App() {
     recorder.onstop = () => {
       const durationMs = Math.max(0, performance.now() - segmentStartedAtRef.current);
       const shouldTranscribe = shouldTranscribeRef.current;
+      speechDetectedRef.current = false;
+      playNext();
       chunksRef.current = [];
       if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
 
@@ -801,7 +907,7 @@ export default function App() {
         const audio = new Blob(segmentChunks, { type: mimeType });
         void (async () => {
           if (!socket) {
-            transcribeAudioRef.current(audio, durationMs, segmentLanguage, sessionSecond);
+            transcribeAudioRef.current(audio, durationMs, segmentLanguage, sessionSecond, overlap);
             return;
           }
           setTranscriptionCount((count) => count + 1);
@@ -826,14 +932,14 @@ export default function App() {
               return;
             }
             if (conversationEpoch !== conversationEpochRef.current) return;
-            routeTranscription(result.transcript, result.languages, segmentLanguage, sessionSecond);
+            routeTranscription(result.transcript, result.languages, segmentLanguage, sessionSecond, overlap);
           } finally {
             setRealtimePartial((current) => current?.segmentId === segmentId ? null : current);
             setTranscriptionCount((count) => Math.max(0, count - 1));
             if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) socket.close();
             if (useFallback && conversationEpoch === conversationEpochRef.current) {
               if (socketFailure) console.warn("Realtime transcription fallback:", socketFailure);
-              transcribeAudioRef.current(audio, durationMs, segmentLanguage, sessionSecond);
+              transcribeAudioRef.current(audio, durationMs, segmentLanguage, sessionSecond, overlap);
             }
           }
         })();
@@ -844,7 +950,7 @@ export default function App() {
       if (captureActiveRef.current) window.setTimeout(() => startSegmentRef.current(), 30);
     };
     recorder.start(250);
-  }, [context, routeTranscription, source, target, transcriptionModel]);
+  }, [confirmSpeaker, context, playNext, routeTranscription, source, target, transcriptionModel]);
 
   useEffect(() => {
     startSegmentRef.current = startSegment;
@@ -866,8 +972,8 @@ export default function App() {
 
   const stopAudioCapture = useCallback((transcribePending = true) => {
     captureActiveRef.current = false;
-    if (vadFrameRef.current !== null) cancelAnimationFrame(vadFrameRef.current);
-    vadFrameRef.current = null;
+    void vadRef.current?.destroy().catch(console.warn);
+    vadRef.current = null;
     const recorder = mediaRecorderRef.current;
     if (recorder?.state === "recording") {
       shouldTranscribeRef.current = transcribePending && speechDetectedRef.current;
@@ -875,11 +981,6 @@ export default function App() {
     } else if (speechDetectedRef.current || pcmSegmentSenderRef.current) {
       finishPcmSegmentRef.current(transcribePending && speechDetectedRef.current);
     }
-    pcmProcessorRef.current?.disconnect();
-    if (pcmProcessorRef.current) pcmProcessorRef.current.onaudioprocess = null;
-    pcmProcessorRef.current = null;
-    pcmSinkRef.current?.disconnect();
-    pcmSinkRef.current = null;
     pcmPreRollRef.current = [];
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     mediaStreamRef.current = null;
@@ -896,75 +997,67 @@ export default function App() {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
-    const audioContext = new AudioContext();
-    const sourceNode = audioContext.createMediaStreamSource(stream);
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 1024;
-    analyser.smoothingTimeConstant = 0.35;
-    sourceNode.connect(analyser);
-    await audioContext.resume();
-
     mediaStreamRef.current = stream;
+    const audioContext = new AudioContext();
     audioContextRef.current = audioContext;
-    captureActiveRef.current = true;
-    setIsListening(true);
-    if (supportedWebmMimeType()) {
-      startSegmentRef.current();
-    } else {
-      const processor = audioContext.createScriptProcessor(4_096, 1, 1);
-      const sink = audioContext.createGain();
-      sink.gain.value = 0;
-      processor.onaudioprocess = (event) => {
-        if (!captureActiveRef.current) return;
-        const audio = encodePcm16Base64(event.inputBuffer.getChannelData(0), audioContext.sampleRate);
-        pcmPreRollRef.current.push(audio);
-        if (pcmPreRollRef.current.length > PCM_PRE_ROLL_CHUNKS) pcmPreRollRef.current.shift();
-        if (speechDetectedRef.current) pcmSegmentSenderRef.current?.(audio);
-      };
-      sourceNode.connect(processor);
-      processor.connect(sink);
-      sink.connect(audioContext.destination);
-      pcmProcessorRef.current = processor;
-      pcmSinkRef.current = sink;
-      beginRealtimeRef.current = beginPcmSegment;
-    }
+    await audioContext.resume();
+    const usePcm = !supportedWebmMimeType();
+    let voicedFrames = 0;
+    const { MicVAD } = await import("@ricky0123/vad-web");
+    const detector = await MicVAD.new({
+      model: "v5",
+      baseAssetPath: "/vad/",
+      onnxWASMBasePath: new URL("/vad/", window.location.origin).href,
+      ortConfig: (ort) => { ort.env.wasm.numThreads = 1; },
+      audioContext,
+      getStream: async () => stream,
+      onFrameProcessed: ({ isSpeech }, frame) => {
+        if (!captureActiveRef.current || mediaStreamRef.current !== stream) return;
+        if (usePcm) {
+          const audio = encodePcm16Base64(frame, 16_000);
+          pcmPreRollRef.current.push(audio);
+          if (pcmPreRollRef.current.length > PCM_PRE_ROLL_CHUNKS) pcmPreRollRef.current.shift();
+          if (speechDetectedRef.current) pcmSegmentSenderRef.current?.(audio);
+        } else if (mediaRecorderRef.current?.state !== "recording") return;
 
-    const samples = new Float32Array(analyser.fftSize);
-    const monitorVoice = () => {
-      if (!captureActiveRef.current) return;
-      analyser.getFloatTimeDomainData(samples);
-      let energy = 0;
-      for (const sample of samples) energy += sample * sample;
-      const rms = Math.sqrt(energy / samples.length);
-      const now = performance.now();
-
-      if (rms > 0.022) {
-        lastVoiceAtRef.current = now;
-        if (!speechDetectedRef.current) {
+        const now = performance.now();
+        // A few confident 32 ms frames confirm speech before interrupting playback.
+        voicedFrames = isSpeech >= 0.65 ? voicedFrames + 1 : 0;
+        if (isSpeech >= 0.35) lastVoiceAtRef.current = now;
+        if (!speechDetectedRef.current && voicedFrames >= (playingRef.current ? 5 : 3)) {
           speechDetectedRef.current = true;
           speechStartedAtRef.current = now;
-          beginRealtimeRef.current();
+          const playing = playingRef.current;
+          const recent = recentPlaybackRef.current;
+          const entry = playing ?? (recent && now <= recent.until ? recent.entry : undefined);
+          beginRealtimeRef.current(entry ? { entry, duringPlayback: !!playing } : undefined);
           setIsSpeaking(true);
         }
-      } else if (speechDetectedRef.current && now - lastVoiceAtRef.current > SILENCE_COMMIT_MS) {
-        finishSegment(true);
-      } else if (speechDetectedRef.current && now - speechStartedAtRef.current > 30_000) {
-        finishSegment(true);
-      }
-      vadFrameRef.current = requestAnimationFrame(monitorVoice);
-    };
-    vadFrameRef.current = requestAnimationFrame(monitorVoice);
+        if (speechDetectedRef.current && (now - lastVoiceAtRef.current > SILENCE_COMMIT_MS || now - speechStartedAtRef.current > 30_000)) {
+          voicedFrames = 0;
+          finishSegment(true);
+        }
+      },
+    });
+    vadRef.current = detector;
+    captureActiveRef.current = true;
+    if (usePcm) beginRealtimeRef.current = beginPcmSegment;
+    else startSegmentRef.current();
+    setIsListening(true);
   }, [beginPcmSegment, finishSegment, recordingSupported]);
 
   useEffect(() => () => {
     controllersRef.current.forEach((controller) => controller.abort());
     realtimeSocketsRef.current.forEach((socket) => socket.close());
     realtimeSocketsRef.current.clear();
-    window.speechSynthesis?.cancel();
+    clearPlayback();
     stopAudioCapture(false);
-  }, [stopAudioCapture]);
+  }, [clearPlayback, stopAudioCapture]);
 
+  const startingSessionRef = useRef(false);
   const startSession = async () => {
+    if (startingSessionRef.current) return;
+    startingSessionRef.current = true;
     if (sessionStatus === "idle") {
       setElapsed(0);
       elapsedRef.current = 0;
@@ -980,6 +1073,8 @@ export default function App() {
       setNotice(error instanceof Error && error.name === "NotAllowedError"
         ? "Trình duyệt chưa được cấp quyền micro."
         : error instanceof Error ? error.message : "Không thể khởi động micro.");
+    } finally {
+      startingSessionRef.current = false;
     }
   };
 
@@ -1051,7 +1146,7 @@ export default function App() {
 
   const clearConversation = () => {
     if (!entries.length) return;
-    if (!window.confirm("Xóa toàn bộ nội dung hội thoại? Hành động này không thể hoàn tác.")) return;
+    if (!window.confirm(t("Xóa toàn bộ nội dung hội thoại? Hành động này không thể hoàn tác."))) return;
     conversationEpochRef.current += 1;
     translationQueueRef.current = Promise.resolve();
     lastTranslationStartedAtRef.current = 0;
@@ -1059,7 +1154,7 @@ export default function App() {
     controllersRef.current.clear();
     realtimeSocketsRef.current.forEach((socket) => socket.close());
     realtimeSocketsRef.current.clear();
-    window.speechSynthesis?.cancel();
+    clearPlayback();
     setEntries([]);
     setRealtimePartial(null);
     setSummary("");
@@ -1086,10 +1181,10 @@ export default function App() {
         body: JSON.stringify({ entries, outputLanguage: "vi", context }),
       });
       const body = (await response.json()) as { summary?: string; error?: string };
-      if (!response.ok || !body.summary) throw new Error(body.error || "Không thể tạo biên bản.");
+      if (!response.ok || !body.summary) throw new Error(body.error || t("Không thể tạo biên bản."));
       setSummary(body.summary);
     } catch (error) {
-      setSummary(error instanceof Error ? error.message : "Không thể tạo biên bản.");
+      setSummary(error instanceof Error ? error.message : t("Không thể tạo biên bản."));
     } finally {
       setIsSummarizing(false);
     }
@@ -1108,8 +1203,8 @@ export default function App() {
         <button
           className={`panel-audio ${voiceEnabled ? "on" : ""}`}
           onClick={() => setVoiceEnabled((value) => !value)}
-          aria-label={voiceEnabled ? "Tắt phát giọng dịch" : "Bật phát giọng dịch"}
-          title="Phát giọng bản dịch"
+          aria-label={voiceEnabled ? t("Tắt phát giọng dịch") : t("Bật phát giọng dịch")}
+          title={t("Phát giọng bản dịch")}
         >
           <Icon name={voiceEnabled ? "volume" : "volumeOff"} />
         </button>
@@ -1126,8 +1221,8 @@ export default function App() {
         ) ? (
           <div className="panel-empty">
             <span><Icon name="mic" /></span>
-            <strong>Chưa có nội dung</strong>
-            <p>Chọn người đang nói và bắt đầu phiên dịch.</p>
+            <strong>{t("Chưa có nội dung")}</strong>
+            <p>{t("Chọn người đang nói và bắt đầu phiên dịch.")}</p>
           </div>
         ) : panelEntries.map((entry) => (
           <article className="transcript-entry" key={entry.id}>
@@ -1135,33 +1230,33 @@ export default function App() {
               className="delete-entry"
               type="button"
               onClick={() => removeEntry(entry.id)}
-              aria-label={`Xóa đoạn hội thoại lúc ${formatEntryTime(entry.sessionSecond)}`}
-              title="Xóa đoạn hội thoại này"
+              aria-label={`${t("Xóa đoạn hội thoại này")} ${formatEntryTime(entry.sessionSecond)}`}
+              title={t("Xóa đoạn hội thoại này")}
             >
               <Icon name="trash" />
             </button>
             <time>{formatEntryTime(entry.sessionSecond)}</time>
             <p className="original-text">{entry.sourceText}</p>
             <p className={`translated-text ${entry.status}`}>
-              {entry.translation || <span className="typing"><i /><i /><i /></span>}
+              {(entry.status === "error" ? t(entry.translation) : entry.translation) || <span className="typing"><i /><i /><i /></span>}
             </p>
           </article>
         ))}
         {realtimePartial?.language === from ? (
           <article className="transcript-entry interim realtime-partial">
-            <time>{isSpeaking ? "TRỰC TIẾP" : "ĐANG HOÀN TẤT"}</time>
-            <p className="original-text">{realtimePartial.text || "Đang nghe…"}</p>
+            <time>{isSpeaking ? t("TRỰC TIẾP") : t("ĐANG HOÀN TẤT")}</time>
+            <p className="original-text">{realtimePartial.text || t("Đang nghe…")}</p>
           </article>
         ) : activeLanguage === from && isSpeaking && (
           <article className="transcript-entry interim">
-            <time>ĐANG GHI</time>
-            <p className="original-text">Đang nghe và nhận dạng trực tiếp…</p>
+            <time>{t("ĐANG GHI")}</time>
+            <p className="original-text">{t("Đang nghe và nhận dạng trực tiếp…")}</p>
           </article>
         )}
         {activeLanguage === from && !isSpeaking && transcriptionCount > 0 && (
           <article className="transcript-entry transcribing">
             <time>{transcriptionProvider.toUpperCase()}</time>
-            <p className="original-text">Đang nhận dạng giọng nói…</p>
+            <p className="original-text">{t("Đang nhận dạng giọng nói…")}</p>
           </article>
         )}
       </div>
@@ -1172,10 +1267,10 @@ export default function App() {
           name={`message-${from}`}
           value={manualText[from]}
           onChange={(event) => setManualText((current) => ({ ...current, [from]: event.target.value }))}
-          placeholder={`Nhập bằng ${LANGUAGES[from].name} để thử…`}
+          placeholder={`${t("Ngôn ngữ nguồn")}: ${LANGUAGES[from].name}`}
           maxLength={4000}
         />
-        <button type="submit" disabled={!manualText[from].trim()} aria-label={`Dịch từ ${LANGUAGES[from].name}`}>
+        <button type="submit" disabled={!manualText[from].trim()} aria-label={`${t("Ngôn ngữ nguồn")}: ${LANGUAGES[from].name}`}>
           <Icon name="send" />
         </button>
       </form>
@@ -1192,8 +1287,8 @@ export default function App() {
         {entries.length === 0 && !realtimePartial && !isSpeaking && transcriptionCount === 0 ? (
           <div className="panel-empty">
             <span><Icon name="mic" /></span>
-            <strong>Chưa có nội dung</strong>
-            <p>Chọn người đang nói và bắt đầu phiên dịch.</p>
+            <strong>{t("Chưa có nội dung")}</strong>
+            <p>{t("Chọn người đang nói và bắt đầu phiên dịch.")}</p>
           </div>
         ) : entries.map((entry) => (
           <article className="transcript-entry merged-entry" key={entry.id}>
@@ -1201,32 +1296,32 @@ export default function App() {
               className="delete-entry"
               type="button"
               onClick={() => removeEntry(entry.id)}
-              aria-label={`Xóa đoạn hội thoại lúc ${formatEntryTime(entry.sessionSecond)}`}
-              title="Xóa đoạn hội thoại này"
+              aria-label={`${t("Xóa đoạn hội thoại này")} ${formatEntryTime(entry.sessionSecond)}`}
+              title={t("Xóa đoạn hội thoại này")}
             >
               <Icon name="trash" />
             </button>
             <p className="original-text" lang={entry.source}>{entry.sourceText}</p>
             <p className={`translated-text ${entry.status}`} lang={entry.target}>
-              {entry.translation || <span className="typing"><i /><i /><i /></span>}
+              {(entry.status === "error" ? t(entry.translation) : entry.translation) || <span className="typing"><i /><i /><i /></span>}
             </p>
           </article>
         ))}
 
         {realtimePartial ? (
           <article className="transcript-entry interim realtime-partial merged-realtime-partial">
-            <time>{isSpeaking ? "TRỰC TIẾP" : "ĐANG HOÀN TẤT"}</time>
-            <p className="original-text" lang={realtimePartial.language}>{realtimePartial.text || "Đang nghe…"}</p>
+            <time>{isSpeaking ? t("TRỰC TIẾP") : t("ĐANG HOÀN TẤT")}</time>
+            <p className="original-text" lang={realtimePartial.language}>{realtimePartial.text || t("Đang nghe…")}</p>
           </article>
         ) : isSpeaking ? (
           <article className="transcript-entry interim">
-            <time>ĐANG GHI · {LANGUAGES[activeLanguage].short}</time>
-            <p className="original-text">Đang nghe và nhận dạng trực tiếp…</p>
+            <time>{t("ĐANG GHI")} · {LANGUAGES[activeLanguage].short}</time>
+            <p className="original-text">{t("Đang nghe và nhận dạng trực tiếp…")}</p>
           </article>
         ) : transcriptionCount > 0 && (
           <article className="transcript-entry transcribing">
             <time>{transcriptionProvider.toUpperCase()}</time>
-            <p className="original-text">Đang nhận dạng giọng nói…</p>
+            <p className="original-text">{t("Đang nhận dạng giọng nói…")}</p>
           </article>
         )}
       </div>
@@ -1245,10 +1340,10 @@ export default function App() {
             name="message-merged"
             value={manualText[activeLanguage]}
             onChange={(event) => setManualText((current) => ({ ...current, [activeLanguage]: event.target.value }))}
-            placeholder={`Nhập bằng ${LANGUAGES[activeLanguage].name} để thử…`}
+            placeholder={`${t("Ngôn ngữ nguồn")}: ${LANGUAGES[activeLanguage].name}`}
             maxLength={4000}
           />
-          <button type="submit" disabled={!manualText[activeLanguage].trim()} aria-label={`Dịch từ ${LANGUAGES[activeLanguage].name}`}>
+          <button type="submit" disabled={!manualText[activeLanguage].trim()} aria-label={`${t("Ngôn ngữ nguồn")}: ${LANGUAGES[activeLanguage].name}`}>
             <Icon name="send" />
           </button>
         </form>
@@ -1264,24 +1359,24 @@ export default function App() {
           <span><strong>Relay</strong><small>AI Interpreter</small></span>
         </div>
 
-        <nav className="mode-tabs" aria-label="Chế độ phiên dịch">
-          <button className={mode === "one-way" ? "active" : ""} onClick={() => { setMode("one-way"); switchSpeaker(source); }}>Một chiều</button>
-          <button className={mode === "two-way" ? "active" : ""} onClick={() => setMode("two-way")}>Hai chiều</button>
+        <nav className="mode-tabs" aria-label={t("Chế độ phiên dịch")}>
+          <button className={mode === "one-way" ? "active" : ""} onClick={() => { setMode("one-way"); switchSpeaker(source); }}>{t("Một chiều")}</button>
+          <button className={mode === "two-way" ? "active" : ""} onClick={() => setMode("two-way")}>{t("Hai chiều")}</button>
         </nav>
 
         <div className="top-actions">
-          <span className={`api-pill ${apiConfigured ? "ready" : ""}`}><i />{apiConfigured ? "AI sẵn sàng" : "Chưa có API"}</span>
+          <span className={`api-pill ${apiConfigured ? "ready" : ""}`}><i />{apiConfigured ? t("AI sẵn sàng") : t("Chưa có API")}</span>
           <button
             className="danger-action clear-all-action"
             onClick={clearConversation}
             disabled={!entries.length}
-            aria-label="Xóa toàn bộ hội thoại"
-            title="Xóa toàn bộ hội thoại"
+            aria-label={t("Xóa toàn bộ hội thoại")}
+            title={t("Xóa toàn bộ hội thoại")}
           >
             <Icon name="trash" />
-            <span>Xóa tất cả</span>
+            <span>{t("Xóa tất cả")}</span>
           </button>
-          <button onClick={() => setShowSettings(true)} aria-label="Cài đặt" title="Cài đặt"><Icon name="settings" /></button>
+          <button onClick={() => setShowSettings(true)} aria-label={t("Cài đặt")} title={t("Cài đặt")}><Icon name="settings" /></button>
         </div>
       </header>
 
@@ -1292,68 +1387,68 @@ export default function App() {
             <strong>Relay</strong>
           </div>
 
-          <nav className="desktop-mode-tabs" aria-label="Chế độ phiên dịch">
-            <button className={mode === "one-way" ? "active" : ""} onClick={() => { setMode("one-way"); switchSpeaker(source); }}>Một chiều</button>
-            <button className={mode === "two-way" ? "active" : ""} onClick={() => setMode("two-way")}>Hai chiều</button>
+          <nav className="desktop-mode-tabs" aria-label={t("Chế độ phiên dịch")}>
+            <button className={mode === "one-way" ? "active" : ""} onClick={() => { setMode("one-way"); switchSpeaker(source); }}>{t("Một chiều")}</button>
+            <button className={mode === "two-way" ? "active" : ""} onClick={() => setMode("two-way")}>{t("Hai chiều")}</button>
           </nav>
 
           <div className="desktop-language-pair">
-            <select aria-label="Ngôn ngữ nguồn" value={source} onChange={(event) => changeSource(event.target.value as LanguageCode)}>
+            <select aria-label={t("Ngôn ngữ nguồn")} value={source} onChange={(event) => changeSource(event.target.value as LanguageCode)}>
               {(Object.keys(LANGUAGES) as LanguageCode[]).map((code) => <option key={code} value={code}>{LANGUAGES[code].name}</option>)}
             </select>
-            <button onClick={swapLanguages} aria-label="Đổi ngôn ngữ"><Icon name="swap" /></button>
-            <select aria-label="Ngôn ngữ đích" value={target} onChange={(event) => changeTarget(event.target.value as LanguageCode)}>
+            <button onClick={swapLanguages} aria-label={t("Đổi ngôn ngữ")}><Icon name="swap" /></button>
+            <select aria-label={t("Ngôn ngữ đích")} value={target} onChange={(event) => changeTarget(event.target.value as LanguageCode)}>
               {(Object.keys(LANGUAGES) as LanguageCode[]).map((code) => <option key={code} value={code}>{LANGUAGES[code].name}</option>)}
             </select>
           </div>
 
           <div className="desktop-transport">
             {sessionStatus === "running" ? (
-              <button className="desktop-control primary" onClick={pauseSession} aria-label="Tạm dừng"><Icon name="pause" /></button>
+              <button className="desktop-control primary" onClick={pauseSession} aria-label={t("Tạm dừng")}><Icon name="pause" /></button>
             ) : (
               <button
                 className="desktop-control primary"
                 onClick={() => void startSession()}
-                aria-label={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
-                title={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
+                aria-label={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
+                title={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
               >
                 <Icon name={sessionStatus === "paused" ? "play" : "mic"} />
               </button>
             )}
-            <button className="desktop-control" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label="Kết thúc"><Icon name="stop" /></button>
+            <button className="desktop-control" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label={t("Kết thúc")}><Icon name="stop" /></button>
           </div>
 
           <time className="desktop-time">{formatTime(elapsed)}</time>
 
           <div className="desktop-actions">
-            <button className={voiceEnabled ? "active" : ""} onClick={() => setVoiceEnabled((value) => !value)} aria-label="Phát giọng dịch" title="Phát giọng dịch"><Icon name={voiceEnabled ? "volume" : "volumeOff"} /></button>
-            <button onClick={exportTranscript} disabled={!entries.length} aria-label="Tải transcript" title="Tải transcript"><Icon name="download" /></button>
-            <button onClick={() => void generateSummary()} disabled={!entries.length} aria-label="Biên bản AI" title="Biên bản AI"><Icon name="notes" /></button>
-            <button className="danger-action" onClick={clearConversation} disabled={!entries.length} aria-label="Xóa toàn bộ hội thoại" title="Xóa toàn bộ hội thoại"><Icon name="trash" /></button>
-            <button onClick={() => setShowSettings(true)} aria-label="Cài đặt" title="Cài đặt"><Icon name="settings" /></button>
+            <button className={voiceEnabled ? "active" : ""} onClick={() => setVoiceEnabled((value) => !value)} aria-label={t("Phát giọng dịch")} title={t("Phát giọng dịch")}><Icon name={voiceEnabled ? "volume" : "volumeOff"} /></button>
+            <button onClick={exportTranscript} disabled={!entries.length} aria-label={t("Tải transcript")} title={t("Tải transcript")}><Icon name="download" /></button>
+            <button onClick={() => void generateSummary()} disabled={!entries.length} aria-label={t("Biên bản AI")} title={t("Biên bản AI")}><Icon name="notes" /></button>
+            <button className="danger-action" onClick={clearConversation} disabled={!entries.length} aria-label={t("Xóa toàn bộ hội thoại")} title={t("Xóa toàn bộ hội thoại")}><Icon name="trash" /></button>
+            <button onClick={() => setShowSettings(true)} aria-label={t("Cài đặt")} title={t("Cài đặt")}><Icon name="settings" /></button>
           </div>
         </header>
 
         <section className="session-controls">
           <div className="audio-source">
             <span className={`source-icon ${isListening ? "live" : ""}`}><Icon name="mic" /></span>
-            <div><small>Nguồn âm thanh</small><strong>Microphone</strong></div>
+            <div><small>{t("Nguồn âm thanh")}</small><strong>Microphone</strong></div>
           </div>
 
           <div className="transport">
             {sessionStatus === "running" ? (
-              <button className="control-button pause" onClick={pauseSession} aria-label="Tạm dừng"><Icon name="pause" /></button>
+              <button className="control-button pause" onClick={pauseSession} aria-label={t("Tạm dừng")}><Icon name="pause" /></button>
             ) : (
               <button
                 className="control-button play"
                 onClick={() => void startSession()}
-                aria-label={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
-                title={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
+                aria-label={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
+                title={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
               >
                 <Icon name={sessionStatus === "paused" ? "play" : "mic"} />
               </button>
             )}
-            <button className="control-button stop" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label="Kết thúc"><Icon name="stop" /></button>
+            <button className="control-button stop" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label={t("Kết thúc")}><Icon name="stop" /></button>
           </div>
 
           <div className="session-timeline">
@@ -1364,18 +1459,18 @@ export default function App() {
           </div>
 
           <div className="session-tools">
-            <button className={voiceEnabled ? "active" : ""} onClick={() => setVoiceEnabled((value) => !value)} title="Phát giọng dịch"><Icon name={voiceEnabled ? "volume" : "volumeOff"} /></button>
-            <button onClick={exportTranscript} disabled={!entries.length} title="Tải transcript"><Icon name="download" /></button>
-            <button onClick={() => void generateSummary()} disabled={!entries.length} title="Biên bản AI"><Icon name="notes" /></button>
+            <button className={voiceEnabled ? "active" : ""} onClick={() => setVoiceEnabled((value) => !value)} title={t("Phát giọng dịch")}><Icon name={voiceEnabled ? "volume" : "volumeOff"} /></button>
+            <button onClick={exportTranscript} disabled={!entries.length} title={t("Tải transcript")}><Icon name="download" /></button>
+            <button onClick={() => void generateSummary()} disabled={!entries.length} title={t("Biên bản AI")}><Icon name="notes" /></button>
           </div>
 
           <button
             className="mobile-collapse-action"
             type="button"
             onClick={() => setMobileHeaderCollapsed(true)}
-            aria-label="Thu gọn phần điều khiển"
+            aria-label={t("Thu gọn phần điều khiển")}
             aria-expanded="true"
-            title="Thu gọn phần điều khiển"
+            title={t("Thu gọn phần điều khiển")}
           >
             <Icon name="chevron" />
           </button>
@@ -1383,12 +1478,12 @@ export default function App() {
 
         <section className="language-toolbar">
           <div className="language-pair">
-            <label htmlFor="source-language">Ngôn ngữ 1</label>
+            <label htmlFor="source-language">{t("Ngôn ngữ 1")}</label>
             <select id="source-language" name="source-language" value={source} onChange={(event) => changeSource(event.target.value as LanguageCode)}>
               {(Object.keys(LANGUAGES) as LanguageCode[]).map((code) => <option key={code} value={code}>{LANGUAGES[code].name}</option>)}
             </select>
-            <button onClick={swapLanguages} aria-label="Đổi ngôn ngữ"><Icon name="swap" /></button>
-            <label htmlFor="target-language">Ngôn ngữ 2</label>
+            <button onClick={swapLanguages} aria-label={t("Đổi ngôn ngữ")}><Icon name="swap" /></button>
+            <label htmlFor="target-language">{t("Ngôn ngữ 2")}</label>
             <select id="target-language" name="target-language" value={target} onChange={(event) => changeTarget(event.target.value as LanguageCode)}>
               {(Object.keys(LANGUAGES) as LanguageCode[]).map((code) => <option key={code} value={code}>{LANGUAGES[code].name}</option>)}
             </select>
@@ -1397,9 +1492,9 @@ export default function App() {
                 className={`merged-input-toggle ${mobileTextInputVisible ? "active" : ""}`}
                 type="button"
                 onClick={() => setMobileTextInputVisible((visible) => !visible)}
-                aria-label={mobileTextInputVisible ? "Ẩn ô nhập" : "Hiện ô nhập"}
+                aria-label={mobileTextInputVisible ? t("Ẩn ô nhập") : t("Hiện ô nhập")}
                 aria-expanded={mobileTextInputVisible}
-                title={mobileTextInputVisible ? "Ẩn ô nhập" : "Nhập bằng bàn phím"}
+                title={mobileTextInputVisible ? t("Ẩn ô nhập") : t("Nhập bằng bàn phím")}
               >
                 <Icon name={mobileTextInputVisible ? "close" : "keyboard"} />
               </button>
@@ -1407,16 +1502,16 @@ export default function App() {
           </div>
 
           <div className="toolbar-right">
-            <div className="text-size-control" aria-label="Cỡ chữ transcript">
-              <span>Cỡ chữ</span>
-              <button onClick={() => adjustTextSize(-1)} disabled={textSizeIndex === 0} aria-label="Thu nhỏ chữ">A−</button>
+            <div className="text-size-control" aria-label={t("Cỡ chữ transcript")}>
+              <span>{t("Cỡ chữ")}</span>
+              <button onClick={() => adjustTextSize(-1)} disabled={textSizeIndex === 0} aria-label={t("Thu nhỏ chữ")}>A−</button>
               <output aria-live="polite">{TEXT_SIZE_LABELS[textSize]}</output>
-              <button onClick={() => adjustTextSize(1)} disabled={textSizeIndex === TEXT_SIZES.length - 1} aria-label="Phóng to chữ">A+</button>
+              <button onClick={() => adjustTextSize(1)} disabled={textSizeIndex === TEXT_SIZES.length - 1} aria-label={t("Phóng to chữ")}>A+</button>
             </div>
           </div>
         </section>
 
-        <section className="mobile-compact-header" aria-label="Điều khiển phiên dịch thu gọn">
+        <section className="mobile-compact-header" aria-label={t("Điều khiển phiên dịch thu gọn")}>
           <div className={`compact-language-pair ${isListening ? "live" : ""}`} title={`${LANGUAGES[source].name} sang ${LANGUAGES[target].name}`}>
             <span>{LANGUAGES[source].short}</span>
             <Icon name="chevron" />
@@ -1425,18 +1520,18 @@ export default function App() {
 
           <div className="compact-transport">
             {sessionStatus === "running" ? (
-              <button className="compact-control primary" onClick={pauseSession} aria-label="Tạm dừng"><Icon name="pause" /></button>
+              <button className="compact-control primary" onClick={pauseSession} aria-label={t("Tạm dừng")}><Icon name="pause" /></button>
             ) : (
               <button
                 className="compact-control primary"
                 onClick={() => void startSession()}
-                aria-label={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
-                title={sessionStatus === "paused" ? "Tiếp tục ghi âm" : "Bắt đầu ghi âm"}
+                aria-label={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
+                title={sessionStatus === "paused" ? t("Tiếp tục ghi âm") : t("Bắt đầu ghi âm")}
               >
                 <Icon name={sessionStatus === "paused" ? "play" : "mic"} />
               </button>
             )}
-            <button className="compact-control" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label="Kết thúc"><Icon name="stop" /></button>
+            <button className="compact-control" onClick={stopSession} disabled={sessionStatus === "idle" && elapsed === 0} aria-label={t("Kết thúc")}><Icon name="stop" /></button>
           </div>
 
           <time>{formatTime(elapsed)}</time>
@@ -1445,9 +1540,9 @@ export default function App() {
               className={`compact-input-toggle ${mobileTextInputVisible ? "active" : ""}`}
               type="button"
               onClick={() => setMobileTextInputVisible((visible) => !visible)}
-              aria-label={mobileTextInputVisible ? "Ẩn ô nhập" : "Hiện ô nhập"}
+              aria-label={mobileTextInputVisible ? t("Ẩn ô nhập") : t("Hiện ô nhập")}
               aria-expanded={mobileTextInputVisible}
-              title={mobileTextInputVisible ? "Ẩn ô nhập" : "Nhập bằng bàn phím"}
+              title={mobileTextInputVisible ? t("Ẩn ô nhập") : t("Nhập bằng bàn phím")}
             >
               <Icon name={mobileTextInputVisible ? "close" : "keyboard"} />
             </button>
@@ -1456,15 +1551,15 @@ export default function App() {
             className="mobile-expand-action"
             type="button"
             onClick={() => setMobileHeaderCollapsed(false)}
-            aria-label="Mở rộng phần điều khiển"
+            aria-label={t("Mở rộng phần điều khiển")}
             aria-expanded="false"
-            title="Mở rộng phần điều khiển"
+            title={t("Mở rộng phần điều khiển")}
           >
             <Icon name="chevron" />
           </button>
         </section>
 
-        {notice && <div className="notice" role="alert"><span>!</span>{notice}<button onClick={() => setNotice(null)}>×</button></div>}
+        {notice && <div className="notice" role="alert"><span>!</span>{t(notice)}<button onClick={() => setNotice(null)}>×</button></div>}
 
         <div className={`transcript-grid ${mode}`}>
           {renderPanel(source, target, forwardEntries, "forward")}
@@ -1475,10 +1570,10 @@ export default function App() {
         <footer className="session-footer">
           <span><i className={sessionStatus === "running" ? "online" : ""} />{
             transcriptionCount > 0
-              ? `${transcriptionProvider} đang xử lý ${transcriptionCount} đoạn âm thanh`
+              ? `${transcriptionProvider} · ${t("Đang nhận dạng giọng nói…")} (${transcriptionCount})`
               : sessionStatus === "running"
-                ? `${isSpeaking ? "Đang ghi âm" : "Đang chờ giọng nói"} · ${LANGUAGES[activeLanguage].name}`
-                : "Sẵn sàng bắt đầu"
+                ? `${isSpeaking ? t("Đang ghi âm") : t("Đang chờ giọng nói")} · ${LANGUAGES[activeLanguage].name}`
+                : t("Sẵn sàng bắt đầu")
           }</span>
           <span>WebM/Opus · STT · AI translation</span>
         </footer>
@@ -1487,12 +1582,16 @@ export default function App() {
       {showSettings && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => setShowSettings(false)}>
           <section className="modal-card settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" onMouseDown={(event) => event.stopPropagation()}>
-            <header><div><span className="modal-icon"><Icon name="settings" /></span><div><h2 id="settings-title">Cài đặt phiên dịch</h2><p>Giúp AI hiểu đúng tên riêng và thuật ngữ.</p></div></div><button onClick={() => setShowSettings(false)} aria-label="Đóng"><Icon name="close" /></button></header>
-            <label htmlFor="translation-context">Từ khóa và ngữ cảnh</label>
-            <textarea id="translation-context" name="translation-context" value={context} onChange={(event) => setContext(event.target.value)} maxLength={1000} placeholder="Ví dụ: Cuộc họp về phần mềm y tế. Tên sản phẩm: MedFlow. Giữ nguyên các từ API, deployment…" />
+            <header><div><span className="modal-icon"><Icon name="settings" /></span><div><h2 id="settings-title">{t("Cài đặt phiên dịch")}</h2><p>{t("Giúp AI hiểu đúng tên riêng và thuật ngữ.")}</p></div></div><button onClick={() => setShowSettings(false)} aria-label={t("Đóng")}><Icon name="close" /></button></header>
+            <label htmlFor="ui-language">{t("Ngôn ngữ giao diện")}</label>
+            <select id="ui-language" className="ui-language-select" value={uiLanguage} onChange={(event) => setUiLanguage(event.target.value as UiLanguage)}>
+              {(Object.keys(UI_LANGUAGES) as UiLanguage[]).map((code) => <option key={code} value={code}>{UI_LANGUAGES[code]}</option>)}
+            </select>
+            <label htmlFor="translation-context">{t("Từ khóa và ngữ cảnh")}</label>
+            <textarea id="translation-context" name="translation-context" value={context} onChange={(event) => setContext(event.target.value)} maxLength={1000} placeholder={t("Ví dụ: Cuộc họp về phần mềm y tế. Tên sản phẩm: MedFlow. Giữ nguyên các từ API, deployment…")} />
             <div className="char-count">{context.length}/1000</div>
             <div className="text-size-setting">
-              <span><strong>Cỡ chữ transcript</strong><small>Phóng to nguyên văn và bản dịch trên cả hai khung</small></span>
+              <span><strong>{t("Cỡ chữ transcript")}</strong><small>{t("Phóng to nguyên văn và bản dịch trên cả hai khung")}</small></span>
               <div>
                 {TEXT_SIZES.map((size) => (
                   <button key={size} className={textSize === size ? "active" : ""} onClick={() => setTextSize(size)}>
@@ -1501,9 +1600,9 @@ export default function App() {
                 ))}
               </div>
             </div>
-            <label className="toggle-row"><span><strong>Gộp hội thoại trên mobile</strong><small>Hiển thị hai chiều trong một luồng theo thời gian</small></span><input type="checkbox" checked={mobileMergedView} onChange={(event) => setMobileMergedView(event.target.checked)} /></label>
-            <label className="toggle-row"><span><strong>Phát giọng bản dịch</strong><small>Đọc bản dịch sau mỗi câu hoàn chỉnh</small></span><input type="checkbox" checked={voiceEnabled} onChange={(event) => setVoiceEnabled(event.target.checked)} /></label>
-            <footer><button className="primary-button" onClick={() => setShowSettings(false)}>Lưu cài đặt</button></footer>
+            <label className="toggle-row"><span><strong>{t("Gộp hội thoại trên mobile")}</strong><small>{t("Hiển thị hai chiều trong một luồng theo thời gian")}</small></span><input type="checkbox" checked={mobileMergedView} onChange={(event) => setMobileMergedView(event.target.checked)} /></label>
+            <label className="toggle-row"><span><strong>{t("Phát giọng bản dịch")}</strong><small>{t("Đọc bản dịch sau mỗi câu hoàn chỉnh")}</small></span><input type="checkbox" checked={voiceEnabled} onChange={(event) => setVoiceEnabled(event.target.checked)} /></label>
+            <footer><button className="primary-button" onClick={() => setShowSettings(false)}>{t("Lưu cài đặt")}</button></footer>
           </section>
         </div>
       )}
@@ -1511,9 +1610,9 @@ export default function App() {
       {showSummary && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => setShowSummary(false)}>
           <section className="modal-card summary-modal" role="dialog" aria-modal="true" aria-labelledby="summary-title" onMouseDown={(event) => event.stopPropagation()}>
-            <header><div><span className="modal-icon ai"><Icon name="notes" /></span><div><h2 id="summary-title">Biên bản AI</h2><p>Tóm tắt phiên hội thoại bằng tiếng Việt.</p></div></div><button onClick={() => setShowSummary(false)} aria-label="Đóng"><Icon name="close" /></button></header>
-            <div className={`summary-content ${isSummarizing ? "loading" : ""}`}>{isSummarizing ? <><span className="summary-loader" /><p>AI đang tạo biên bản…</p></> : <pre>{summary}</pre>}</div>
-            <footer><button onClick={() => setShowSummary(false)}>Đóng</button><button className="primary-button" onClick={() => navigator.clipboard.writeText(summary)} disabled={!summary || isSummarizing}>Sao chép</button></footer>
+            <header><div><span className="modal-icon ai"><Icon name="notes" /></span><div><h2 id="summary-title">{t("Biên bản AI")}</h2><p>{t("Tóm tắt phiên hội thoại bằng tiếng Việt.")}</p></div></div><button onClick={() => setShowSummary(false)} aria-label={t("Đóng")}><Icon name="close" /></button></header>
+            <div className={`summary-content ${isSummarizing ? "loading" : ""}`}>{isSummarizing ? <><span className="summary-loader" /><p>{t("AI đang tạo biên bản…")}</p></> : <pre>{summary}</pre>}</div>
+            <footer><button onClick={() => setShowSummary(false)}>{t("Đóng")}</button><button className="primary-button" onClick={() => navigator.clipboard.writeText(summary)} disabled={!summary || isSummarizing}>{t("Sao chép")}</button></footer>
           </section>
         </div>
       )}
